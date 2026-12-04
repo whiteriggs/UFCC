@@ -1,13 +1,13 @@
 {
   "champion": "Paris Saint-Germain FC",
-  "kickoff_utc": "2026-12-04T19:45:00Z",
-  "home": "Toulouse FC",
+  "kickoff_utc": "2026-12-08T20:00:00Z",
+  "home": "Aston Villa FC",
   "away": "Paris Saint-Germain FC",
-  "home_crest": "https://crests.football-data.org/511.png",
+  "home_crest": "https://crests.football-data.org/58.png",
   "away_crest": "https://crests.football-data.org/524.png",
-  "competition": "Ligue 1",
+  "competition": "UEFA Champions League",
   "venue": "",
   "is_home": false,
-  "opponent": "Toulouse FC",
-  "opponent_crest": "https://crests.football-data.org/511.png"
+  "opponent": "Aston Villa FC",
+  "opponent_crest": "https://crests.football-data.org/58.png"
 }
