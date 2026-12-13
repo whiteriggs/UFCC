@@ -1,13 +1,13 @@
 {
   "champion": "Paris Saint-Germain FC",
-  "kickoff_utc": "2026-12-12T16:15:00Z",
-  "home": "Paris Saint-Germain FC",
-  "away": "Paris FC",
-  "home_crest": "https://crests.football-data.org/524.png",
-  "away_crest": "https://crests.football-data.org/1045.png",
+  "kickoff_utc": "2027-01-03T19:45:00Z",
+  "home": "Racing Club de Lens",
+  "away": "Paris Saint-Germain FC",
+  "home_crest": "https://crests.football-data.org/546.png",
+  "away_crest": "https://crests.football-data.org/524.png",
   "competition": "Ligue 1",
   "venue": "",
-  "is_home": true,
-  "opponent": "Paris FC",
-  "opponent_crest": "https://crests.football-data.org/1045.png"
+  "is_home": false,
+  "opponent": "Racing Club de Lens",
+  "opponent_crest": "https://crests.football-data.org/546.png"
 }
