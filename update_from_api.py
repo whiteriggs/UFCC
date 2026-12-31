@@ -438,14 +438,17 @@ def run() -> int:
             try:
                 supplemental = club_schedule.fetch_results(
                     champion, espn_names, last_date, date.today(), anchor=last)
+            except club_schedule.ScheduleConflict:
+                # A contradictory ESPN anchor is evidence of a conflict, not
+                # an outage. Do not mask it by switching to another source.
+                raise
             except (OSError, ValueError, KeyError) as exc:
                 print(f"  · WARN ESPN: {exc}; comprobando linaje original")
                 try:
                     matches = club_schedule.historical_tail(last, date.today())
                 except (OSError, ValueError, KeyError) as error:
                     raise RuntimeError(f"No hay cobertura completa del campeón: {error}") from None
-                if primary and not matches:
-                    raise RuntimeError("El linaje original aún no confirma nuevos partidos; no salto posibles copas")
+                matches = club_schedule.verify_historical_tail(primary, matches, champion)
             else:
                 matches = club_schedule.merge_results(primary, supplemental, champion, espn_names)
             if matches and NEXT_MATCH_PATH.exists():

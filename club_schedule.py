@@ -7,6 +7,8 @@ Team IDs are explicitly mapped and learned only from an overlapping fixture.
 from __future__ import annotations
 
 import json
+import re
+import unicodedata
 import urllib.parse
 import urllib.request
 from datetime import date, datetime, timezone
@@ -14,6 +16,39 @@ from pathlib import Path
 
 MAP_PATH = Path("data/espn_team_map.json")
 BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer/all/teams"
+
+
+class ScheduleConflict(ValueError):
+    """Providers report incompatible evidence; do not fall back past it."""
+
+
+def _name_key(name):
+    """Only normalize orthography and explicit leading/trailing FC/CF/AFC.
+
+    No fuzzy matching, initials, city-only guesses or reserve-team stripping.
+    Unknown aliases need confirmation rather than an automatically learned ID.
+    """
+    if not isinstance(name, str) or not name.strip():
+        raise ScheduleConflict("Missing club name")
+    plain = "".join(c for c in unicodedata.normalize("NFKD", name.casefold())
+                    if not unicodedata.combining(c))
+    words = re.findall(r"[^\W_]+", plain)
+    while len(words) > 1 and words[0] in {"fc", "cf", "afc"}:
+        words.pop(0)
+    while len(words) > 1 and words[-1] in {"fc", "cf", "afc"}:
+        words.pop()
+    return tuple(words)
+
+
+def _compatible_names(a, b):
+    # Refuse to treat different teams with similar names as equivalent.
+    ka, kb = _name_key(a), _name_key(b)
+    return bool(ka) and ka == kb
+
+
+def _opponent(m, champion):
+    side = _champion_side(m, champion)
+    return m["awayTeam" if side == "homeTeam" else "homeTeam"]
 
 
 def load_map():
@@ -132,27 +167,42 @@ def fetch_results(champion, names, since, today, anchor=None):
     years = list(range(start.year - (start.month < 7), today.year - (today.month < 7) + 1))
     if today.month < 7:
         years.append(None)
-    by_id = {}
-    saw_anchor = False
+    all_by_id = {}
     for year in years:
         for event in schedule(tid, season=year):
             day = kickoff(event["date"]).date()
             if day < start or day > today:
                 continue
             row = parse_event(event, tid, champion, names, finished=True)
-            if row:
-                if day == start:
-                    if anchor is not None:
-                        _, home, away, hg, ag, _ = anchor
-                        expected_side = "homeTeam" if home == champion else "awayTeam"
-                        if (_champion_side(row, champion) != expected_side
-                                or row["score"]["fullTime"] != {"home": hg, "away": ag}):
-                            raise ValueError("ESPN last match disagrees with stored score or home/away")
-                    saw_anchor = True
-                else:
-                    by_id[row["id"]] = row
-    if not saw_anchor:
+            if row is None:
+                continue
+            previous = all_by_id.get(row["id"])
+            if previous is not None:
+                def identity(match):
+                    return (match["utcDate"], match["homeTeam"]["id"],
+                            match["awayTeam"]["id"], match["score"])
+                if identity(previous) != identity(row):
+                    raise ScheduleConflict("Conflicting ESPN copies of the same event")
+            all_by_id[row["id"]] = row
+    anchor_events = {ident: row for ident, row in all_by_id.items() if _day(row) == start}
+    by_id = {ident: row for ident, row in all_by_id.items() if _day(row) != start}
+    if not anchor_events:
         raise ValueError("ESPN schedule did not contain the last recorded match date")
+    if len(anchor_events) != 1:
+        raise ScheduleConflict("Multiple distinct ESPN results on the last recorded match date")
+    if anchor is not None:
+        _, home, away, hg, ag, _ = anchor
+        if champion not in (home, away):
+            raise ScheduleConflict("Stored last match does not contain champion")
+        row = next(iter(anchor_events.values()))
+        expected_side = "homeTeam" if home == champion else "awayTeam"
+        expected_opponent = away if home == champion else home
+        if (_champion_side(row, champion) != expected_side
+                or row["score"]["fullTime"] != {"home": hg, "away": ag}
+                or not _compatible_names(_opponent(row, champion)["name"], expected_opponent)):
+            raise ScheduleConflict("ESPN last match disagrees with stored opponent, score or home/away")
+        if row["score"]["winner"] not in ("DRAW", "HOME_TEAM" if expected_side == "homeTeam" else "AWAY_TEAM"):
+            raise ScheduleConflict("ESPN last match winner conflicts with stored champion")
     return sorted(by_id.values(), key=lambda row: row["utcDate"])
 
 
@@ -179,49 +229,109 @@ def _champion_side(m, champion):
     return sides[0]
 
 
-def merge_results(primary, supplemental, champion, names):
-    """Merge BEFORE applying boxing transfers; a conflict stops the update.
+def _same_result(primary, other, champion, *, precise_kickoff):
+    """Compare participants, sides and outcome; historical times are synthetic."""
+    return (
+        _champion_side(primary, champion) == _champion_side(other, champion)
+        and _compatible_names(_opponent(primary, champion)["name"],
+                              _opponent(other, champion)["name"])
+        and (not precise_kickoff
+             or abs((kickoff(other["utcDate"]) - kickoff(primary["utcDate"])).total_seconds()) <= 3600)
+        and other["score"]["fullTime"] == primary["score"]["fullTime"]
+        and other["score"]["winner"] == primary["score"]["winner"]
+    )
 
-    Same club/sides, near-identical kickoff and identical score/winner are
-    required to treat two providers' matches as the same official match.
-    A single team cannot play two senior official matches at the same time.
-    Keep the primary provider's canonical names, learn supplemental IDs.
+
+def _learn(names, tid, canonical):
+    previous = names.get(tid)
+    if previous is not None and not _compatible_names(previous, canonical):
+        raise ScheduleConflict(f"Conflicting team names for ESPN ID {tid}: {previous}, {canonical}")
+    # Prevent a new ID from silently taking the identity of an existing team.
+    if any(other_id != tid and _compatible_names(name, canonical)
+           for other_id, name in names.items()):
+        raise ScheduleConflict(f"More than one ESPN ID for {canonical}")
+    names[tid] = previous if previous is not None else canonical
+
+
+def merge_results(primary, supplemental, champion, names):
+    """Merge BEFORE applying boxing transfers and only learn verified IDs.
+
+    Matching kickoff, sides, opponent identity and score/winner are required.
+    If any overlap conflicts, do not mutate the caller's ID map.
     """
+    candidate_names = names.copy()
     per_day = {}
     for m in supplemental:
         if _day(m) in per_day:
-            raise ValueError("More than one ESPN fixture on the same UTC date")
+            raise ScheduleConflict("More than one ESPN fixture on the same UTC date")
         per_day[_day(m)] = m
     seen_primary = set()
-    for m in primary:
+    for source_match in primary:
+        m = source_match
         day = _day(m)
         if day in seen_primary:
-            raise ValueError("More than one primary fixture on the same UTC date")
+            raise ScheduleConflict("More than one primary fixture on the same UTC date")
         seen_primary.add(day)
-        side = _champion_side(m, champion)
+        _champion_side(m, champion)
         other = per_day.get(day)
         if other:
-            if (
-                _champion_side(other, champion) != side
-                or abs((kickoff(other["utcDate"]) - kickoff(m["utcDate"])).total_seconds()) > 3600
-                or other["score"]["fullTime"] != m["score"]["fullTime"]
-                or other["score"]["winner"] != m["score"]["winner"]
-            ):
-                raise ValueError(f"Sources disagree on {day}; waiting for verification")
+            if not _same_result(m, other, champion, precise_kickoff=True):
+                raise ScheduleConflict(f"Sources disagree on {day}; waiting for verification")
             for key in ("homeTeam", "awayTeam"):
                 tid, canonical = other[key]["id"], m[key]["name"]
-                previous = names.get(tid)
-                if previous is not None and previous != canonical:
-                    raise ValueError(f"Conflicting team names for ESPN ID {tid}: {previous}, {canonical}")
-                names[tid] = canonical
+                _learn(candidate_names, tid, canonical)
+                # Retain previously established canonical identity when sources
+                # only differ in e.g. FC suffix or diacritics.
+                if candidate_names[tid] != canonical:
+                    if m is source_match:
+                        m = {**source_match, "homeTeam": dict(source_match["homeTeam"]),
+                             "awayTeam": dict(source_match["awayTeam"])}
+                    m[key]["name"] = candidate_names[tid]
         per_day[day] = m
-    # Preserve names and IDs for an ESPN-only opponent, so a cup upset can
-    # continue following the new champion without needing a football-data ID.
+    # Preserve names/IDs for ESPN-only opponents after all overlaps are checked.
+    # An identified club with an already mapped name but different ID conflicts.
     for m in supplemental:
         if _day(m) not in seen_primary:
             for key in ("homeTeam", "awayTeam"):
-                names.setdefault(m[key]["id"], m[key]["name"])
+                _learn(candidate_names, m[key]["id"], m[key]["name"])
+    names.update(candidate_names)
     return [per_day[d] for d in sorted(per_day)]
+
+
+def verify_historical_tail(primary, historical, champion):
+    """Use only the original lineage's confirmed tail, checked against primary.
+
+    The historical source has date-only times. Don't append a primary match
+    absent from the continuous tail: an intervening cup may be missing.
+    After a confirmed title transfer, later matches of the former holder are
+    irrelevant; the caller will query the new holder separately.
+    """
+    if not historical:
+        if primary:
+            raise ScheduleConflict("Original lineage does not yet confirm new primary results")
+        return historical
+    by_day = {}
+    for m in historical:
+        if _day(m) in by_day:
+            raise ScheduleConflict("Multiple historical matches on the same date")
+        _champion_side(m, champion)
+        by_day[_day(m)] = m
+    last = max(by_day)
+    end = by_day[last]
+    champion_side = _champion_side(end, champion)
+    won_by = end["score"]["winner"]
+    left_title = won_by == ("AWAY_TEAM" if champion_side == "homeTeam" else "HOME_TEAM")
+    seen = set()
+    for m in primary:
+        day = _day(m)
+        if left_title and day > last:
+            continue
+        if day in seen:
+            raise ScheduleConflict("Multiple primary matches on the same date")
+        seen.add(day)
+        if day not in by_day or not _same_result(m, by_day[day], champion, precise_kickoff=False):
+            raise ScheduleConflict(f"Primary and original lineage disagree on {day}; waiting for verification")
+    return historical
 
 
 def historical_tail(last, today):
