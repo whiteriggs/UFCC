@@ -27,13 +27,19 @@ with ESPN's public all-competitions club schedule. The free football-data
 plan excludes competitions such as the Coupe de France and FIFA Intercontinental
 Cup. ESPN is queried before applying the title transfers, not just when
 football-data returns zero matches; the feeds are merged chronologically,
-deduplicated and checked for conflicting results. Friendlies are excluded.
+deduplicated and checked for conflicting results and opposing-club identities.
+Only orthographic and explicit FC/CF/AFC name variants are normalized; ambiguous
+club names, multiple distinct matches on the anchor date, or conflicting
+results halt the update. Friendlies are excluded.
 Verified ESPN team IDs are stored in `data/espn_team_map.json` and new
 opponent IDs are learned from overlapping matches.
 
 If ESPN is unavailable or cannot confirm the last stored match, the original
 UFCC history provides a fallback anchored to that exact match and a continuous
-tail. If neither source can establish the chain, the update fails rather than
+tail. This fallback also checks every overlapping primary result and blocks
+unconfirmed gaps (except later matches of a former holder after a confirmed
+title transfer). An ESPN anchor conflict is not treated as an outage.
+If neither source can establish the chain, the update fails rather than
 advancing the champion over an unknown match. ESPN's endpoint is public and
 not a guaranteed API contract; future coverage may need additional mappings.
 The next fixture is selected from both schedules, including cups.

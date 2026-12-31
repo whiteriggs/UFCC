@@ -1,6 +1,9 @@
 import copy
 import json
 import sqlite3
+import shutil
+import tempfile
+from pathlib import Path
 import unittest
 from datetime import date, datetime, timezone
 from unittest.mock import patch
@@ -20,7 +23,7 @@ def event(event_id, day, away, hg, ag, *, slug="fifa.intercontinental_cup", name
                               "competitors": [
                                   {"homeAway": "home", "team": {"id": "160", "displayName": "Paris Saint-Germain"},
                                    "score": {"value": hg}, "winner": hg > ag},
-                                  {"homeAway": "away", "team": {"id": away, "displayName": "Opponent"},
+                                  {"homeAway": "away", "team": {"id": away, "displayName": NAMES.get(away, "Opponent")},
                                    "score": {"value": ag}, "winner": ag > hg}]}]}
 
 
@@ -92,6 +95,137 @@ class ClubScheduleTests(unittest.TestCase):
         with patch.object(cs, "schedule", return_value=[e2, e1, e2]):
             self.assertEqual([x["id"] for x in cs.fetch_results(PSG, NAMES, "2026-12-12", date(2026, 12, 31))], ["next"])
             self.assertEqual(cs.fetch_results(PSG, NAMES, "2026-12-16", date(2026, 12, 31)), [])
+
+    def test_same_score_and_kickoff_but_different_rival_rejected(self):
+        names = {"160": PSG}
+        e = event("one", "2026-12-19", "999", 2, 0)
+        e["competitions"][0]["competitors"][1]["team"]["displayName"] = "Marseille"
+        espn = cs.parse_event(e, "160", PSG, names, finished=True)
+        primary = copy.deepcopy(espn)
+        primary["homeTeam"]["id"] = 524
+        primary["awayTeam"] = {"id": 546, "name": "Racing Club de Lens"}
+        with self.assertRaisesRegex(cs.ScheduleConflict, "Sources disagree"):
+            cs.merge_results([primary], [espn], PSG, names)
+        self.assertEqual(names, {"160": PSG})
+
+    def test_map_updates_are_atomic_on_later_conflict(self):
+        names = {"160": PSG}
+        first = cs.parse_event(event("one", "2026-12-16", "7084", 2, 0),
+                               "160", PSG, names, finished=True)
+        second = cs.parse_event(event("two", "2026-12-19", "999", 2, 0),
+                                "160", PSG, names, finished=True)
+        p1, p2 = copy.deepcopy(first), copy.deepcopy(second)
+        p1["awayTeam"]["name"] = "Mamelodi Sundowns FC"
+        p2["awayTeam"]["name"] = "Marseille"
+        with self.assertRaises(cs.ScheduleConflict):
+            cs.merge_results([p1, p2], [first, second], PSG, names)
+        self.assertEqual(names, {"160": PSG})
+
+    def test_normalization_accepts_verified_orthography_but_not_reserves(self):
+        self.assertTrue(cs._compatible_names("Saint-Pierre Milizac FC", "Saint Pierre Milizac"))
+        self.assertTrue(cs._compatible_names("FC Córdoba", "Cordoba CF"))
+        self.assertFalse(cs._compatible_names("Paris FC", "Paris Saint-Germain FC"))
+        self.assertFalse(cs._compatible_names("FC Barcelona", "FC Barcelona B"))
+        self.assertFalse(cs._compatible_names("Lens", "Marseille"))
+
+    def test_anchor_wrong_rival_rejected_even_when_score_matches(self):
+        e = event("wrong", "2026-12-12", "7084", 2, 0)
+        anchor = ("2026-12-12", PSG, "Paris FC", 2, 0, PSG)
+        with patch.object(cs, "schedule", return_value=[e]):
+            with self.assertRaisesRegex(cs.ScheduleConflict, "stored opponent"):
+                cs.fetch_results(PSG, NAMES, anchor[0], date(2026, 12, 31), anchor)
+
+    def test_two_different_anchor_day_events_rejected_even_if_identical_scores(self):
+        e1 = event("one", "2026-12-12", "7084", 2, 0)
+        e2 = event("two", "2026-12-12", "134087", 2, 0)
+        anchor = ("2026-12-12", PSG, "Mamelodi Sundowns", 2, 0, PSG)
+        with patch.object(cs, "schedule", return_value=[e1, e2]):
+            with self.assertRaisesRegex(cs.ScheduleConflict, "Multiple distinct"):
+                cs.fetch_results(PSG, NAMES, anchor[0], date(2026, 12, 31), anchor)
+
+    def test_repeated_same_anchor_id_is_not_a_second_fixture(self):
+        e = event("one", "2026-12-12", "7084", 2, 0)
+        anchor = ("2026-12-12", PSG, "Mamelodi Sundowns FC", 2, 0, PSG)
+        copy_of_event = copy.deepcopy(e)
+        copy_of_event["competitions"][0]["venue"]["fullName"] = "Another spelling"
+        with patch.object(cs, "schedule", return_value=[e, copy_of_event]):
+            self.assertEqual(cs.fetch_results(PSG, NAMES, anchor[0], date(2026, 12, 31), anchor), [])
+
+    def test_same_anchor_id_conflicting_score_rejected(self):
+        e1 = event("one", "2026-12-12", "7084", 2, 0)
+        e2 = event("one", "2026-12-12", "7084", 3, 0)
+        anchor = ("2026-12-12", PSG, "Mamelodi Sundowns", 2, 0, PSG)
+        with patch.object(cs, "schedule", return_value=[e1, e2]):
+            with self.assertRaisesRegex(cs.ScheduleConflict, "Conflicting ESPN copies"):
+                cs.fetch_results(PSG, NAMES, anchor[0], date(2026, 12, 31), anchor)
+
+    def test_historical_overlap_checks_rival_score_and_winner_not_kickoff(self):
+        primary = self.row(event("1", "2026-12-16", "7084", 2, 0))
+        historical = copy.deepcopy(primary)
+        historical["utcDate"] = "2026-12-16T12:00Z"
+        historical["awayTeam"]["name"] = "Mamelodi Sundowns FC"
+        self.assertEqual(cs.verify_historical_tail([primary], [historical], PSG), [historical])
+        for key in ("rival", "score", "winner"):
+            wrong = copy.deepcopy(historical)
+            if key == "rival":
+                wrong["awayTeam"]["name"] = "Marseille"
+            elif key == "score":
+                wrong["score"]["fullTime"]["away"] = 1
+            else:
+                wrong["score"]["winner"] = "DRAW"
+            with self.subTest(key=key), self.assertRaises(cs.ScheduleConflict):
+                cs.verify_historical_tail([primary], [wrong], PSG)
+
+    def test_historical_tail_cannot_skip_primary_match_before_or_after_it(self):
+        historical = self.row(event("h", "2026-12-16", "7084", 2, 0))
+        for day in ("2026-12-15", "2026-12-19"):
+            primary = self.row(event("p", day, "134087", 2, 0))
+            with self.subTest(day=day), self.assertRaises(cs.ScheduleConflict):
+                cs.verify_historical_tail([primary], [historical], PSG)
+        with self.assertRaises(cs.ScheduleConflict):
+            cs.verify_historical_tail([historical], [], PSG)
+
+    def test_historical_transfer_ignores_later_former_holder_match(self):
+        loss = self.row(event("h", "2026-12-16", "7084", 0, 2))
+        later = self.row(event("p", "2026-12-19", "134087", 1, 0))
+        self.assertEqual(cs.verify_historical_tail([loss, later], [loss], PSG), [loss])
+
+    def test_updater_anchor_conflict_does_not_fall_back_or_change_database(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d) / "ufcc.db"
+            shutil.copyfile(updater.DB_PATH, db)
+            before = db.read_bytes()
+            with (patch.object(updater, "DB_PATH", db),
+                  patch.object(updater, "should_skip_run", return_value=False),
+                  patch.object(updater, "API_KEY", ""),
+                  patch.object(cs, "fetch_results", side_effect=cs.ScheduleConflict("wrong rival")),
+                  patch.object(cs, "historical_tail") as fallback,
+                  patch.object(cs, "save_map") as save):
+                with self.assertRaises(cs.ScheduleConflict):
+                    updater.run()
+                fallback.assert_not_called()
+                save.assert_not_called()
+            self.assertEqual(db.read_bytes(), before)
+
+    def test_updater_fallback_conflict_does_not_change_database(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d) / "ufcc.db"
+            shutil.copyfile(updater.DB_PATH, db)
+            before = db.read_bytes()
+            primary = self.row(event("p", "2026-12-20", "7084", 2, 0))
+            historical = self.row(event("h", "2026-12-20", "134087", 2, 0))
+            with (patch.object(updater, "DB_PATH", db),
+                  patch.object(updater, "should_skip_run", return_value=False),
+                  patch.object(updater, "API_KEY", "test"),
+                  patch.object(updater, "resolve_team_id", return_value=524),
+                  patch.object(updater, "fetch_finished_matches", return_value=[primary]),
+                  patch.object(cs, "fetch_results", side_effect=OSError("ESPN offline")),
+                  patch.object(cs, "historical_tail", return_value=[historical]),
+                  patch.object(cs, "save_map") as save):
+                with self.assertRaises(cs.ScheduleConflict):
+                    updater.run()
+                save.assert_not_called()
+            self.assertEqual(db.read_bytes(), before)
 
     def test_next_fixture_uses_all_competitions(self):
         def fixture(day, id, slug):
