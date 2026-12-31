@@ -37,6 +37,10 @@ from urllib.error import URLError
 
 API_MATCHES = "https://www.theufwc.com/api/matches?order=asc&pageSize=9999&pageNumber=1"
 API_NEXT = "https://www.theufwc.com/api/matches/next"
+# ESPN men's national team IDs verified from their schedule. Other champions
+# continue to use the existing football-data / Wikipedia / UFWC paths.
+from ufwc_espn import TEAM_IDS as ESPN_NATION_IDS, SCHEDULE as ESPN_RESULTS_SCHEDULE
+ESPN_SCHEDULE = ESPN_RESULTS_SCHEDULE + "?fixture=true"
 CACHE = Path("cache_html") / "theufwc_matches.json"
 # Snapshot base COMMITEADO (no en .gitignore). Es la red de seguridad cuando la
 # API de theufwc.com no está disponible (p.ej. devolvió 401 al cerrar su API):
@@ -125,7 +129,7 @@ def fetch_json(url: str):
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
-def load_matches() -> list[dict]:
+def load_matches(status: dict | None = None) -> list[dict]:
     """API histórica más la cola persistida; base/caché si la API no responde."""
     snapshot = BASE if BASE.exists() else CACHE
     saved = (
@@ -139,11 +143,17 @@ def load_matches() -> list[dict]:
         if not saved:
             raise SystemExit(f"No se puede acceder a la API y no hay base/caché: {exc}")
         print(f"WARN: API UFWC no disponible; usando {snapshot}: {exc}")
+        print("::warning::UFWC primary API unavailable; using saved lineage and available live fallbacks.")
+        if status is not None:
+            status["history_source"] = "saved_snapshot"
+            status["history_warning"] = "Primary UFWC API unavailable; saved lineage and live fallbacks only."
         return saved
     if not isinstance(data, dict) or not isinstance(data.get("matches"), list) or not data["matches"]:
         raise ValueError("La API UFWC no devolvió un historial válido; no se publica.")
     from ufwc_live import merge_history
     rows = merge_history(data["matches"], saved)
+    if status is not None:
+        status["history_source"] = "primary_api_with_saved_tail"
     CACHE.parent.mkdir(parents=True, exist_ok=True)
     CACHE.write_text(json.dumps(data), encoding="utf-8")
     return rows
@@ -154,6 +164,112 @@ def load_next() -> dict | None:
         return fetch_json(API_NEXT)
     except Exception:
         return None
+
+
+def _future_kickoff(value: str, now: datetime) -> datetime | None:
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.tzinfo is None or dt <= now:
+            return None
+        return dt.astimezone(timezone.utc)
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _valid_next(candidate: dict | None, current: str, now: datetime) -> bool:
+    return bool(isinstance(candidate, dict) and candidate.get("champion") == current
+                and isinstance(candidate.get("opponent"), str)
+                and candidate["opponent"].strip() and candidate["opponent"] != current
+                and _future_kickoff(candidate.get("kickoff_utc"), now))
+
+
+def load_espn_next(current: str, code: str, names: dict, now: datetime) -> tuple[dict | None, bool]:
+    """Get earliest scheduled future match; flag whether ESPN confirmed its list."""
+    team_id = ESPN_NATION_IDS.get(code)
+    if team_id is None:
+        return None, False
+    try:
+        data = fetch_json(ESPN_SCHEDULE.format(team_id))
+        team = data.get("team") or {}
+        events = data.get("events")
+        if str(team.get("id")) != team_id or team.get("abbreviation") != code or not isinstance(events, list):
+            raise ValueError("unexpected team or schedule")
+        candidates = []
+        for event in events:
+            comp = event["competitions"][0]
+            status = comp["status"]["type"]
+            if status["name"] != "STATUS_SCHEDULED" or status.get("completed"):
+                continue
+            kickoff = _future_kickoff(comp["date"], now)
+            if kickoff is None:
+                continue
+            by_side = {c["homeAway"]: c["team"] for c in comp["competitors"]}
+            if set(by_side) != {"home", "away"}:
+                raise ValueError("unexpected competitors")
+            home = by_side["home"]
+            away = by_side["away"]
+            if str(home.get("id")) == team_id and home.get("abbreviation") == code:
+                is_home, opponent = True, away
+            elif str(away.get("id")) == team_id and away.get("abbreviation") == code:
+                is_home, opponent = False, home
+            else:
+                raise ValueError("scheduled event does not include expected nation")
+            opp_code = opponent.get("abbreviation") or ""
+            opp = names.get(opp_code, opponent.get("displayName"))
+            candidate = {
+                "champion": current, "kickoff_utc": kickoff.isoformat().replace("+00:00", "Z"),
+                "opponent": opp, "opponent_code": opp_code, "is_home": is_home,
+                "competition": (event.get("league") or {}).get("name", ""),
+                "venue": (comp.get("venue") or {}).get("fullName", ""),
+                "source": "ESPN", "verification": "live",
+            }
+            if not _valid_next(candidate, current, now):
+                raise ValueError("invalid fixture")
+            candidates.append((kickoff, candidate))
+        return min(candidates, key=lambda x: x[0])[1] if candidates else None, True
+    except (URLError, TimeoutError, ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+        print(f"WARN: ESPN next fixture unavailable for {current}: {exc}")
+        return None, False
+
+
+def choose_next(current: str, code_of: dict, live_next: dict | None, path: Path,
+                now: datetime) -> dict | None:
+    """Never re-publish an elapsed fixture or one belonging to a former holder."""
+    code = code_of.get(current, "")
+    espn_next, espn_checked = load_espn_next(current, code, {c:n for n,c in code_of.items()}, now)
+    # Prefer the earliest calendar date across live fallbacks, using precise ESPN
+    # kick-off/venue on ties (Wikipedia often has a date only).
+    candidates = [m for m in (espn_next, live_next) if _valid_next(m, current, now)]
+    if candidates:
+        return min(candidates, key=lambda m: _future_kickoff(m["kickoff_utc"], now).date())
+    nxt = load_next()
+    if isinstance(nxt, dict) and nxt.get("home") and nxt.get("away"):
+        nh, na = nxt["home"], nxt["away"]
+        nhn, nan = nh["name"]["en"], na["name"]["en"]
+        opponent = nan if nhn == current else (nhn if nan == current else None)
+        ms_k = nxt.get("dateTime") or nxt.get("matchDate")
+        if opponent and ms_k:
+            try:
+                kickoff = datetime.fromtimestamp(ms_k / 1000, tz=timezone.utc)
+                candidate = {
+                    "champion": current, "kickoff_utc": kickoff.isoformat().replace("+00:00", "Z"),
+                    "opponent": opponent, "is_home": nhn == current,
+                    "competition": "", "venue": "",
+                    "opponent_code": na["fifaCode"] if nhn == current else nh["fifaCode"],
+                }
+                if _valid_next(candidate, current, now):
+                    return candidate
+            except (TypeError, ValueError, OverflowError):
+                pass
+    if not espn_checked and path.exists():
+        try:
+            cached = json.loads(path.read_text(encoding="utf-8"))
+            if _valid_next(cached, current, now):
+                print("WARN: Next fixture not refreshed; retaining same-champion future fixture.")
+                return {**cached, "verification": "cached"}
+        except (OSError, ValueError):
+            pass
+    return None
 
 
 def iso_date(ms: int) -> str:
@@ -186,7 +302,8 @@ def adjusted_days(a: str, b: str) -> int:
 
 def main() -> None:
     DATA.mkdir(parents=True, exist_ok=True)
-    rows = load_matches()  # ascendente por nº de partido
+    history_status = {}
+    rows = load_matches(history_status)  # ascendente por nº de partido
 
     # Extensión "en vivo": si theufwc.com va por detrás (p.ej. durante un
     # torneo), seguimos al campeón vigente con football-data.org y añadimos los
@@ -194,6 +311,8 @@ def main() -> None:
     live_next: dict | None = None
     from ufwc_live import extend as _live_extend
     rows, live_next = _live_extend(rows)
+    from ufwc_espn import extend_results
+    rows = extend_results(rows, fetch_json, datetime.now(timezone.utc), history_status)
 
     flags: dict[str, str] = {}      # nombre selección -> emoji bandera ("escudo")
     confed: dict[str, str] = {}     # nombre selección -> confederación
@@ -236,43 +355,16 @@ def main() -> None:
         json.dumps(obj, ensure_ascii=False, separators=(",", ":")), encoding="utf-8"
     )
 
-    # next_match.json: próxima defensa del título (si hay partido programado).
-    # Prioridad a la extensión en vivo (football-data); si no la hay, theufwc.com.
+    # Próxima defensa: live fallback, fixture ESPN para selecciones verificadas,
+    # API UFWC o última programación válida durante un fallo de fuentes.
     current = matches[0][8] if matches else None
     nxt_path = DATA / "next_match.json"
-    wrote_next = False
-    if live_next and current and live_next.get("opponent"):
-        opp = live_next["opponent"]
-        flags.setdefault(opp, FLAG.get(live_next.get("opponent_code", ""), ""))
-        write("next_match.json", {
-            "champion": live_next.get("champion", current),
-            "kickoff_utc": live_next["kickoff_utc"],
-            "opponent": opp,
-            "is_home": live_next.get("is_home", False),
-            "competition": live_next.get("competition", ""),
-            "venue": live_next.get("venue", ""),
-        })
-        wrote_next = True
-    nxt = None if wrote_next else load_next()
-    if isinstance(nxt, dict) and nxt.get("home") and current:
-        nh, na = nxt["home"], nxt["away"]
-        nhn, nan = nh["name"]["en"], na["name"]["en"]
-        flags.setdefault(nhn, FLAG.get(nh["fifaCode"], ""))
-        flags.setdefault(nan, FLAG.get(na["fifaCode"], ""))
-        opponent = nan if nhn == current else (nhn if nan == current else None)
-        ms_k = nxt.get("dateTime") or nxt.get("matchDate")
-        if opponent and ms_k:
-            kickoff = datetime.fromtimestamp(ms_k / 1000, tz=timezone.utc)
-            write("next_match.json", {
-                "champion": current,
-                "kickoff_utc": kickoff.isoformat().replace("+00:00", "Z"),
-                "opponent": opponent,
-                "is_home": nhn == current,
-                "competition": "",
-                "venue": "",
-            })
-            wrote_next = True
-    if not wrote_next and nxt_path.exists():
+    chosen = choose_next(current, code_of, live_next, nxt_path, datetime.now(timezone.utc)) if current else None
+    if chosen:
+        opp_code = chosen.get("opponent_code") or code_of.get(chosen["opponent"], "")
+        flags.setdefault(chosen["opponent"], FLAG.get(opp_code, ""))
+        write("next_match.json", {k: v for k, v in chosen.items() if k != "opponent_code"})
+    elif nxt_path.exists():
         nxt_path.unlink()
 
     # clubs.json: selección -> emoji bandera (hace de "escudo").
@@ -399,6 +491,7 @@ def main() -> None:
         } if shortest else None,
         "most_changes_year": {"year": most_year[0], "changes": most_year[1]} if most_year else None,
         "current_champion": matches[0][8] if matches else None,
+        **history_status,
     }
     write("stats.json", stats)
 

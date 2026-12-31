@@ -22,13 +22,28 @@ Live: <https://ufcc-stats.github.io/UFCC/>
 
 The historical lineage was scraped once from
 [stevesfootballstats.uk](https://www.stevesfootballstats.uk/unofficial_football_club_championship_ufcc.html).
-Daily updates use the [football-data.org](https://www.football-data.org/)
-free API to detect new matches of the current champion, insert them, and
-swap the title if the holder loses.
+Daily updates combine [football-data.org](https://www.football-data.org/)
+with ESPN's public all-competitions club schedule. The free football-data
+plan excludes competitions such as the Coupe de France and FIFA Intercontinental
+Cup. ESPN is queried before applying the title transfers, not just when
+football-data returns zero matches; the feeds are merged chronologically,
+deduplicated and checked for conflicting results. Friendlies are excluded.
+Verified ESPN team IDs are stored in `data/espn_team_map.json` and new
+opponent IDs are learned from overlapping matches.
 
-A GitHub Actions workflow keeps everything in sync automatically. On match
-days the new result appears on the site within minutes of the final whistle;
-the rest of the time the API stays untouched.
+If ESPN is unavailable or cannot confirm the last stored match, the original
+UFCC history provides a fallback anchored to that exact match and a continuous
+tail. If neither source can establish the chain, the update fails rather than
+advancing the champion over an unknown match. ESPN's endpoint is public and
+not a guaranteed API contract; future coverage may need additional mappings.
+The next fixture is selected from both schedules, including cups.
+
+A GitHub Actions workflow runs the updater and exports the site automatically.
+Scheduled GitHub runs can be delayed; the site is not a guaranteed live score
+service. On 31 December 2026 the missing 16 December (2–0 against Mamelodi
+Sundowns) and 19 December (0–6 at Saint-Pierre Milizac) results were verified
+against the PSG official match reports and restored. Tests: `python -m unittest
+-v test_club_schedule test_ufwc`.
 
 ## A couple of design choices
 
@@ -60,6 +75,26 @@ Wikipedia title change against a team other than the saved champion stops
 publication instead of silently skipping a reign. A GitHub Action keeps it
 in sync automatically and runs `python -m unittest -v test_ufwc` first.
 
+When the primary UFWC API returns HTTP 401 or is otherwise unavailable, the
+dataset retains the saved lineage and emits a GitHub Actions warning; Nations
+`stats.json` identifies this with `history_source: "saved_snapshot"` and
+`history_warning`. A successful job then means the saved history was preserved,
+not that the primary API confirmed fresh results. For mapped senior nations (Belgium, Germany, Italy, France and Türkiye),
+the public ESPN all-competitions schedule supplies the next fixture, including
+the Nations League, and supplement results only after matching the last
+recorded title match by date, participants and actual score. On title transfer
+it follows the mapped successor; conflicts, unknown scores or competitions
+leave the existing lineage intact and set `results_verification: "espn_unconfirmed"`.
+An independently matched anchor and inspected schedule is indicated by
+`results_verification: "espn_anchor_matched"`, not a guarantee of upstream
+coverage. For unmapped nations the
+existing football-data.org, Wikipedia and UFWC sources still apply. A
+previously published future fixture is retained during a source failure only
+if it belongs to the current champion, and marked `verification: "cached"`.
+The 25 March 2027 Belgium–Germany fixture is independently confirmed by
+[UEFA](https://www.uefa.com/uefanationsleague/match/2050901--belgium-vs-germany/)
+and the [Belgian FA](https://tickets.rbfa.be/en/event/info/Belgium-Germany/e1ba24fb-91ca-4472-8b44-cc7b0ef23b9c).
+
 ## Repo
 
 ```
@@ -67,7 +102,8 @@ docs/                 GitHub Pages root (static site)
 docs/data/            clubs (UFCC) JSON
 docs/data-ufwc/       nations (UFWC) JSON
 ufcc.db               SQLite database (clubs)
-update_from_api.py    incremental updater (football-data.org)
+update_from_api.py    incremental updater (football-data.org + all-competition ESPN)
+club_schedule.py      supplemental results, fixtures and original lineage fallback
 export_web.py         SQLite → JSON exporter (clubs)
 scrape_ufwc.py        UFWC nations scraper (theufwc.com) → docs/data-ufwc/
 ufwc_live.py          live tail: follows the champion via football-data.org
