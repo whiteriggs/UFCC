@@ -407,7 +407,8 @@ def _wiki_infobox() -> dict | None:
         req = urllib.request.Request(WIKI_URL, headers={"User-Agent": WIKI_UA})
         with urllib.request.urlopen(req, timeout=30) as r:
             text = r.read().decode("utf-8", errors="replace")
-    except Exception:
+    except Exception as exc:
+        print(f"WARN: Wikipedia UFWC no disponible: {exc}")
         return None
     champ_block = _wiki_section(text, "Current Champions", ["Title gained"])
     gained_block = _wiki_section(text, "Title gained", ["Title defences", "Next defence"])
@@ -416,6 +417,7 @@ def _wiki_infobox() -> dict | None:
     mc = re.search(r"\{\{fb\|([A-Za-z]{3})\}\}", champ_block)
     champion_code = mc.group(1).upper() if mc else None
     if not champion_code:
+        print("WARN: No se pudo interpretar el campeón de Wikipedia UFWC.")
         return None
     defences = [
         ev
@@ -544,6 +546,8 @@ def _wiki_defences(
 
 
 def _wiki_next(wiki: dict, champion: str | None, name_by_code: dict[str, str]) -> dict | None:
+    if not champion or name_by_code.get(wiki.get("champion_code"), wiki.get("champion_code")) != champion:
+        return None
     n = wiki.get("next")
     if not n or not n.get("date") or not n.get("opponent_code"):
         return None

@@ -25,6 +25,8 @@ import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import club_schedule
+
 DB_PATH = Path("ufcc.db")
 TEAM_MAP_PATH = Path("data/api_team_map.json")
 CRESTS_DIR = Path("crests")
@@ -54,7 +56,7 @@ FREE_TIER_COMPETITIONS = [
 
 def api_get(path: str, params: dict[str, str | int] | None = None) -> dict:
     if not API_KEY:
-        sys.exit("ERROR: FOOTBALL_DATA_KEY no está definida.")
+        raise RuntimeError("FOOTBALL_DATA_KEY no está definida.")
     url = f"{API_BASE}{path}"
     if params:
         url += "?" + urllib.parse.urlencode(params)
@@ -323,15 +325,20 @@ def match_to_row(m: dict, champion: str) -> dict:
     home_crest = m["homeTeam"].get("crest")
     away_crest = m["awayTeam"].get("crest")
     full = m["score"].get("fullTime") or {}
-    hg = full.get("home") or 0
-    ag = full.get("away") or 0
+    hg, ag = full.get("home"), full.get("away")
+    if type(hg) is not int or type(ag) is not int or min(hg, ag) < 0:
+        raise ValueError("Partido finalizado sin marcador válido")
+    if champion not in (home, away):
+        raise ValueError("Partido ajeno al campeón vigente")
     winner_code = m["score"].get("winner")
-    if winner_code == "HOME_TEAM":
+    if winner_code == "HOME_TEAM" and hg >= ag:
         result, winner = "H", home
-    elif winner_code == "AWAY_TEAM":
+    elif winner_code == "AWAY_TEAM" and ag >= hg:
         result, winner = "A", away
-    else:
+    elif winner_code == "DRAW" and hg == ag:
         result, winner = "D", champion
+    else:
+        raise ValueError("Resultado final incoherente")
     league = (m.get("competition") or {}).get("name", "")
     venue = m.get("venue") or ""
     iso_dt = m["utcDate"]
@@ -349,7 +356,7 @@ def match_to_row(m: dict, champion: str) -> dict:
         "date_iso": d.isoformat(),
         "date_raw": f"{d.day}/{d.month}/{d.year}",
         "winner": winner,
-        "source_url": f"https://www.football-data.org/match/{m['id']}",
+        "source_url": m.get("source_url") or f"https://www.football-data.org/match/{m['id']}",
     }
 
 
@@ -403,6 +410,7 @@ def run() -> int:
         print("Skip: fuera de ventana de polling y no toca chequeo horario.")
         return 0
     team_map = load_team_map()
+    espn_names = club_schedule.load_map()
     con = sqlite3.connect(DB_PATH)
     con.execute("PRAGMA foreign_keys = ON")
     try:
@@ -410,19 +418,46 @@ def run() -> int:
         for swap in range(MAX_CHAMPION_SWAPS + 1):
             champion, last_date, last_no = current_champion_state(con)
             print(f"[{swap}] campeón vigente: {champion} (último partido {last_date}, #{last_no})")
-            team_id = resolve_team_id(champion, team_map)
-            if team_id is None:
-                print("  · sin team_id, abortando esta iteración.")
-                break
+            primary = []
+            team_id = resolve_team_id(champion, team_map) if API_KEY else None
+            if team_id is not None:
+                try:
+                    primary = fetch_finished_matches(team_id, last_date)
+                    # Preserve the exact database name for the champion even
+                    # if the provider has renamed its team.
+                    for match in primary:
+                        for side in ("homeTeam", "awayTeam"):
+                            if match[side].get("id") == team_id:
+                                match[side]["name"] = champion
+                except (RuntimeError, OSError, ValueError) as exc:
+                    print(f"  · WARN football-data: {exc}")
+                    primary = []
+            last = con.execute(
+                "SELECT date_iso, home, away, home_goals, away_goals, champion_after "
+                "FROM matches ORDER BY match_no DESC LIMIT 1").fetchone()
             try:
-                matches = fetch_finished_matches(team_id, last_date)
-            except RuntimeError as e:
-                # Error transitorio de la API: 403 "check your subscription"
-                # esporádico, 429 rate-limit, 5xx o timeout. No marcamos el run
-                # como fallido: salimos limpio y el cron lo reintentará en la
-                # siguiente ventana (o en el chequeo horario).
-                print(f"  · WARN: API no disponible al pedir partidos de {champion}: {e}")
-                return 0
+                supplemental = club_schedule.fetch_results(
+                    champion, espn_names, last_date, date.today(), anchor=last)
+            except (OSError, ValueError, KeyError) as exc:
+                print(f"  · WARN ESPN: {exc}; comprobando linaje original")
+                try:
+                    matches = club_schedule.historical_tail(last, date.today())
+                except (OSError, ValueError, KeyError) as error:
+                    raise RuntimeError(f"No hay cobertura completa del campeón: {error}") from None
+                if primary and not matches:
+                    raise RuntimeError("El linaje original aún no confirma nuevos partidos; no salto posibles copas")
+            else:
+                matches = club_schedule.merge_results(primary, supplemental, champion, espn_names)
+            if matches and NEXT_MATCH_PATH.exists():
+                try:
+                    pending = json.loads(NEXT_MATCH_PATH.read_text("utf-8"))
+                    if pending and pending.get("champion") == champion:
+                        expected = club_schedule.kickoff(pending["kickoff_utc"]).date()
+                        days = {club_schedule.kickoff(m["utcDate"]).date() for m in matches}
+                        if date.fromisoformat(last_date) < expected < max(days) and expected not in days:
+                            raise RuntimeError(f"No se confirma el partido previsto del {expected}; no saltamos partidos")
+                except (ValueError, KeyError, TypeError):
+                    pass
             print(f"  · {len(matches)} match(es) nuevo(s) desde {last_date}")
             if not matches:
                 break
@@ -474,6 +509,7 @@ def run() -> int:
             if not changed_champion:
                 break
 
+        club_schedule.save_map(espn_names)
         print(f"Total partidos añadidos: {total_added}")
 
         # Próximo partido del campeón vigente.
@@ -505,21 +541,47 @@ def run() -> int:
 
         if not preserve_existing:
             champion, _, _ = current_champion_state(con)
-            team_id = resolve_team_id(champion, team_map)
-            payload: dict | None = None
+            team_id = resolve_team_id(champion, team_map) if API_KEY else None
+            candidates = []
             if team_id is not None:
                 try:
                     m = fetch_next_scheduled_match(team_id)
                     if m:
-                        payload = scheduled_to_payload(m, champion)
-                        print(
-                            f"Próximo partido: {payload['kickoff_utc']} "
-                            f"{payload['home']} vs {payload['away']} ({payload['competition']})"
-                        )
-                    else:
-                        print("Próximo partido: ninguno en los próximos 120 días.")
-                except Exception as e:
-                    print(f"No se pudo obtener próximo partido: {e}")
+                        for side in ("homeTeam", "awayTeam"):
+                            if m[side].get("id") == team_id:
+                                m[side]["name"] = champion
+                        candidates.append(m)
+                except (RuntimeError, OSError, ValueError) as exc:
+                    print(f"WARN próximo partido football-data: {exc}")
+            espn_ok = True
+            try:
+                m = club_schedule.fetch_next(champion, espn_names, datetime.now(timezone.utc))
+                if m:
+                    candidates.append(m)
+            except (OSError, ValueError, KeyError) as exc:
+                espn_ok = False
+                print(f"WARN próximo partido ESPN: {exc}")
+            now = datetime.now(timezone.utc)
+            candidates = [m for m in candidates if club_schedule.kickoff(m["utcDate"]) > now]
+            payload = scheduled_to_payload(min(candidates, key=lambda m: club_schedule.kickoff(m["utcDate"])), champion) if candidates else None
+            # Keep a still-future known cup fixture during a provider outage
+            # rather than jumping to a later league game.
+            if next_path.exists():
+                try:
+                    existing = json.loads(next_path.read_text(encoding="utf-8"))
+                    if existing and existing.get("champion") == champion:
+                        if (not espn_ok and club_schedule.kickoff(existing["kickoff_utc"]) > now
+                                and (payload is None or club_schedule.kickoff(existing["kickoff_utc"]) < club_schedule.kickoff(payload["kickoff_utc"]))):
+                            payload = existing
+                        elif (payload and payload["home"] == existing.get("home")
+                              and payload["away"] == existing.get("away")
+                              and club_schedule.kickoff(payload["kickoff_utc"]) == club_schedule.kickoff(existing["kickoff_utc"])):
+                            for field in ("home_crest", "away_crest", "opponent_crest"):
+                                payload[field] = existing.get(field) or payload.get(field)
+                except (ValueError, KeyError, TypeError):
+                    pass
+            if payload:
+                print(f"Próximo partido: {payload['kickoff_utc']} {payload['home']} vs {payload['away']}")
             next_path.write_text(
                 json.dumps(payload, ensure_ascii=False, indent=2) if payload else "null",
                 encoding="utf-8",
